@@ -1,25 +1,30 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import time
 from typing import Any
 from uuid import UUID
 
 from dotenv import load_dotenv
 from fastapi import APIRouter, HTTPException, status
-from google import genai
-from google.genai import types
+from langchain_core.messages import HumanMessage, SystemMessage
+# from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_groq import ChatGroq
 from pydantic import BaseModel
 
 from database import get_supabase_client
 
 load_dotenv()
 
+logger = logging.getLogger(__name__)
+
 # ---------------------------------------------------------------------------
-# Gemini client
+# Gemini API config
 # ---------------------------------------------------------------------------
-_gemini_client = genai.Client()
-MODEL = "gemini-2.5-flash"
+# MODEL = "gemini-2.5-flash"
+MODEL = "llama-3.1-8b-instant"
 
 ROUTINE_ANALYSIS_SYSTEM_INSTRUCTION = """You are an expert nutritionist and dietitian with 20+ years of clinical experience.
 
@@ -97,6 +102,21 @@ def _build_profile_context(profile: dict[str, Any]) -> str:
     return "\n".join(lines) if lines else "No profile data available."
 
 
+def _build_menu_context(menu_items: list[dict[str, Any]], max_items: int = 40) -> str:
+    """Return a compact JSON list of menu items for grounding recommendations."""
+    trimmed = menu_items[:max_items]
+    compact = [
+        {
+            "item_name": item.get("item_name"),
+            "price": float(item.get("price") or 0),
+            "est_calories": item.get("est_calories"),
+        }
+        for item in trimmed
+    ]
+    payload = json.dumps(compact, separators=(",", ":"))
+    return payload
+
+
 # ---------------------------------------------------------------------------
 # Route: POST /api/user/analyze-routine
 # ---------------------------------------------------------------------------
@@ -138,9 +158,44 @@ async def analyze_routine(payload: RoutineAnalysisRequest) -> RoutineAnalysisRes
     # ------------------------------------------------------------------
     profile_context = _build_profile_context(profile)
 
+    # Pull the latest uploaded menu (if any) to ground suggestions.
+    menu_context = ""
+    try:
+        menu_resp = (
+            supabase.table("menus")
+            .select("id, location_name, created_at")
+            .eq("user_id", user_id_str)
+            .order("created_at", desc=True)
+            .limit(1)
+            .execute()
+        )
+        latest_menu = (menu_resp.data or [None])[0]
+        if latest_menu and latest_menu.get("id"):
+            items_resp = (
+                supabase.table("menu_items")
+                .select("item_name, price, est_calories, est_protein_g, est_carbs_g, est_fats_g")
+                .eq("menu_id", latest_menu["id"])
+                .execute()
+            )
+            menu_items = items_resp.data or []
+            if menu_items:
+                location_name = latest_menu.get("location_name") or "Latest uploaded menu"
+                total_items = len(menu_items)
+                menu_note = ""
+                if total_items > 40:
+                    menu_note = f"(showing 40 of {total_items} items)"
+                menu_context = (
+                    f"## Menu Items (from {location_name}) {menu_note}\n"
+                    f"{_build_menu_context(menu_items)}\n\n"
+                    "When mentioning specific foods in your summary, only use items from this list.\n"
+                )
+    except Exception as exc:
+        logger.warning("[analyze-routine] Failed to load menu items: %s", exc)
+
     prompt = (
         f"## User Health Profile\n{profile_context}\n\n"
         f"## User's Typical Daily Diet (self-described)\n{payload.routine_description}\n\n"
+        f"{menu_context}"
         "Analyze this routine diet against the user's health profile and goals. "
         "Return ONLY a raw JSON object as specified – nothing else."
     )
@@ -149,17 +204,60 @@ async def analyze_routine(payload: RoutineAnalysisRequest) -> RoutineAnalysisRes
     # 3. Call Gemini
     # ------------------------------------------------------------------
     try:
-        response = _gemini_client.models.generate_content(
+        api_key = os.getenv("GROQ_API_KEY")
+        if not api_key:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="AI API key is not configured.",
+            )
+
+        llm = ChatGroq(
             model=MODEL,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                system_instruction=ROUTINE_ANALYSIS_SYSTEM_INSTRUCTION,
-                response_mime_type="application/json",
-                temperature=0.4,
-            ),
+            temperature=0.4,
+            api_key=api_key,
         )
 
-        raw_text: str = response.text.strip()
+        max_attempts = 3
+        backoff_seconds = 1.5
+        response = None
+
+        for attempt in range(1, max_attempts + 1):
+            try:
+                response = llm.invoke(
+                    [
+                        SystemMessage(content=ROUTINE_ANALYSIS_SYSTEM_INSTRUCTION),
+                        HumanMessage(content=prompt),
+                    ]
+                )
+                break
+            except Exception as exc:
+                logger.exception("[analyze-routine] AI call failed")
+                is_overloaded = "503" in str(exc) or getattr(exc, "status_code", None) == 503
+                if is_overloaded and attempt < max_attempts:
+                    time.sleep(backoff_seconds)
+                    backoff_seconds *= 2
+                    continue
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="The AI service is currently overloaded. Please try again shortly.",
+                ) from exc
+
+        if response is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="The AI service did not return a response. Please try again.",
+            )
+
+        raw_text = response.content
+        if not isinstance(raw_text, str):
+            raw_text = json.dumps(raw_text)
+        raw_text = raw_text.strip()
+
+        if not raw_text:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="AI service returned an empty response.",
+            )
 
         # Defensively strip any stray markdown fences
         if raw_text.startswith("```"):
@@ -176,7 +274,10 @@ async def analyze_routine(payload: RoutineAnalysisRequest) -> RoutineAnalysisRes
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="AI returned an invalid JSON response. Please try again.",
         ) from exc
+    except HTTPException:
+        raise
     except Exception as exc:
+        logger.exception("[analyze-routine] Unexpected error")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"The AI analysis service is temporarily unavailable: {exc}",
