@@ -277,7 +277,7 @@ function AnalysisResults({
             {analysis.lacking.map((item, i) => (
               <Badge
                 key={i}
-                className="bg-yellow-100 text-yellow-800 hover:bg-yellow-100 dark:bg-yellow-900/40 dark:text-yellow-300"
+                className="max-w-full whitespace-normal wrap-break-word bg-yellow-100 text-yellow-800 hover:bg-yellow-100 dark:bg-yellow-900/40 dark:text-yellow-300"
               >
                 {item}
               </Badge>
@@ -294,7 +294,7 @@ function AnalysisResults({
           </p>
           <div className="flex flex-wrap gap-2">
             {analysis.excess.map((item, i) => (
-              <Badge key={i} variant="destructive">
+              <Badge key={i} variant="destructive" className="max-w-full whitespace-normal wrap-break-word">
                 {item}
               </Badge>
             ))}
