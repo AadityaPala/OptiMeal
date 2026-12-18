@@ -389,8 +389,21 @@ async def upload_menu(
   try:
     items_resp = supabase.table("menu_items").insert(rows).execute()
   except Exception as exc:  # pragma: no cover - defensive
-    # Permit rollout before the vector columns have been added in Supabase.
-    if embeddings:
+    # Permit a staged rollout when the optional vector columns are not yet
+    # present. Do not retry arbitrary network/database failures: a timed-out
+    # insert might already have committed and a blind retry could duplicate rows.
+    error_text = str(exc).lower()
+    vector_schema_issue = any(
+        marker in error_text
+        for marker in (
+            "schema cache",
+            "column",
+            "embedding",
+            "does not exist",
+            "could not find",
+        )
+    )
+    if embeddings and vector_schema_issue:
       print(f"[Menu] Vector columns unavailable; retrying without embeddings: {exc}")
       try:
         items_resp = supabase.table("menu_items").insert(base_rows).execute()
