@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import os
@@ -13,6 +14,7 @@ from fastapi import APIRouter, File, Form, HTTPException, UploadFile, status
 from pydantic import BaseModel, Field, ValidationError
 
 from database import get_supabase_client
+from rag.embeddings import EMBEDDING_MODEL, build_menu_embedding_text, embed_texts
 
 router = APIRouter(
     prefix="/api/menu",
@@ -341,30 +343,69 @@ async def upload_menu(
         detail="Menu ID not returned from database insert.",
     )
 
-  # Bulk insert menu items.
+  # Create embeddings for semantic retrieval. Uploads must still succeed
+  # when the embedding provider is temporarily unavailable.
+  embedding_documents = [
+      build_menu_embedding_text(
+          {
+              "item_name": item.item_name,
+              "est_calories": item.est_calories,
+              "est_protein_g": item.est_protein,
+              "est_carbs_g": item.est_carbs,
+              "est_fats_g": item.est_fats,
+          }
+      )
+      for item in parsed_items
+  ]
+  embeddings: list[list[float]] = []
+  try:
+    embeddings = await asyncio.to_thread(embed_texts, embedding_documents)
+  except Exception as exc:  # pragma: no cover - external embedding service
+    print(f"[Menu] Embedding generation skipped; upload will continue: {exc}")
+
   rows = []
-  for item in parsed_items:
-    rows.append(
-        {
-            "menu_id": str(menu_id),
-            "item_name": item.item_name,
-            "price": item.price,
-            "est_calories": item.est_calories,
-            # Map AI fields to DB column names with _g suffix.
-            "est_protein_g": item.est_protein,
-            "est_carbs_g": item.est_carbs,
-            "est_fats_g": item.est_fats,
-        }
-    )
+  base_rows = []
+  for index, item in enumerate(parsed_items):
+    row = {
+        "menu_id": str(menu_id),
+        "item_name": item.item_name,
+        "price": item.price,
+        "est_calories": item.est_calories,
+        "est_protein_g": item.est_protein,
+        "est_carbs_g": item.est_carbs,
+        "est_fats_g": item.est_fats,
+    }
+    base_rows.append(row)
+    if embeddings:
+      row.update(
+          {
+              "embedding": embeddings[index],
+              "embedding_text": embedding_documents[index],
+              "embedding_model": EMBEDDING_MODEL,
+          }
+      )
+    rows.append(row)
 
   try:
     items_resp = supabase.table("menu_items").insert(rows).execute()
   except Exception as exc:  # pragma: no cover - defensive
-    print("[Menu] Exception while inserting menu items:", exc)
-    raise HTTPException(
-        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-        detail=str(exc),
-    ) from exc
+    # Permit rollout before the vector columns have been added in Supabase.
+    if embeddings:
+      print(f"[Menu] Vector columns unavailable; retrying without embeddings: {exc}")
+      try:
+        items_resp = supabase.table("menu_items").insert(base_rows).execute()
+      except Exception as retry_exc:
+        print("[Menu] Exception while inserting menu items:", retry_exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to insert menu items.",
+        ) from retry_exc
+    else:
+      print("[Menu] Exception while inserting menu items:", exc)
+      raise HTTPException(
+          status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+          detail="Failed to insert menu items.",
+      ) from exc
 
   items_error = getattr(items_resp, "error", None)
   if items_error:
